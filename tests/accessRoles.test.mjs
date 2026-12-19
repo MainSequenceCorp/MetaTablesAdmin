@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  canRevoke, grantableRoles, grantChange, managesCreator, parsePrincipalKey, principalDirectory, principalKey, principalName, revokeChange,
+  canRevoke, grantableRoles, grantChange, grantSourceLabel, managesCreator, parsePrincipalKey, principalDirectory, principalKey, principalName, revokeChange,
   roleLabel, roleRank, sourceLabel, withFoundPrincipals, workloadName, writesData,
 } from "../src/accessRoles.ts";
 
 const texts = { summary: "s", impact: "i", not_included: "n" };
 const roles = [
-  { role: "metadata_viewer", actions: ["tables.get"], principals: ["user", "workload", "team"], ...texts },
-  { role: "data_viewer", actions: ["tables.get", "tables.get_data"], principals: ["user", "workload", "team"], ...texts },
-  { role: "data_writer", actions: [], principals: ["user", "workload", "team"], ...texts },
-  { role: "editor", actions: [], principals: ["user", "workload", "team"], ...texts },
+  { role: "metadata_viewer", actions: ["tables.get"], principals: ["user", "workload", "team", "branch"], ...texts },
+  { role: "data_viewer", actions: ["tables.get", "tables.get_data"], principals: ["user", "workload", "team", "branch"], ...texts },
+  { role: "data_writer", actions: [], principals: ["user", "workload", "team", "branch"], ...texts },
+  { role: "editor", actions: [], principals: ["user", "workload", "team", "branch"], ...texts },
   { role: "owner", actions: [], principals: ["user", "team"], ...texts },
 ];
 
@@ -112,4 +112,31 @@ test("the creating workload is named from the directory, or by its UID when the 
   assert.equal(workloadName(directory, hidden), `Workload ${hidden}`);
   assert.equal(sourceLabel({ source: "manager", role: null, workload_user_uid: "bot" }, { directory }), "Manages the creating workload, nightly (Job workload)");
   assert.equal(sourceLabel({ source: "manager", role: null, workload_user_uid: hidden }, { directory }), `Manages the creating workload, Workload ${hidden}`);
+});
+
+test("a bound branch is named by the platform's name, or by its UID, and is never offered owner", () => {
+  const named = "0b6d1f2e-3c4a-4b5d-8e6f-7a8b9c0d1e2f", pasted = "9f8e7d6c-5b4a-4321-8fed-cba987654321";
+  const directory = principalDirectory({ users: [], teams: [] },
+    [{ principal_kind: "branch", principal_uid: named }, { principal_kind: "branch", principal_uid: pasted }], undefined,
+    new Map([[named, "orders-service · main"]]));
+  assert.equal(principalName(directory, "branch", named), "orders-service · main");
+  assert.equal(directory.get(principalKey("branch", named)).available, true);
+  assert.equal(principalName(directory, "branch", pasted), pasted);
+  assert.equal(directory.get(principalKey("branch", pasted)).available, false);
+  // A branch the panel never saw is named by its UID, not as a user.
+  assert.equal(principalName(directory, "branch", "other"), "other");
+  const reasons = Object.fromEntries(grantableRoles(roles, "owner", directory.get(principalKey("branch", pasted))).map(item => [item.definition.role, item.reason]));
+  assert.deepEqual(reasons, { metadata_viewer: null, data_viewer: null, data_writer: null, editor: null, owner: "Not for branches" });
+  assert.equal(canRevoke({ principal_kind: "branch", principal_uid: pasted, source: "direct" }, { canManage: true, directory }), true);
+  assert.equal(canRevoke({ principal_kind: "branch", principal_uid: pasted, source: "direct" }, { canManage: false, callerUid: "ana", directory }), false);
+});
+
+test("a binding says how it was made, and a branch source names the branch", () => {
+  assert.equal(grantSourceLabel("declared"), "Declared by its application");
+  assert.equal(grantSourceLabel("explicit"), "Granted");
+  assert.equal(grantSourceLabel(undefined), null);
+  const directory = principalDirectory({ users: [], teams: [] }, [{ principal_kind: "branch", principal_uid: "b1" }], undefined, new Map([["b1", "billing · main"]]));
+  assert.equal(sourceLabel({ source: "direct", principal_kind: "branch", principal_uid: "b1" }, { directory }), "Branch billing · main");
+  assert.equal(sourceLabel({ source: "namespace", namespace_uid: "ns", principal_kind: "branch", principal_uid: "b1" }, { directory, namespaceNames: { ns: "orders" } }),
+    "Namespace orders through branch billing · main");
 });

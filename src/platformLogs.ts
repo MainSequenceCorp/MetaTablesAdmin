@@ -31,6 +31,9 @@ export function setPlatformSender(next: PlatformSender | null) {
   snapshots.clear();
 }
 
+/** The host's sender for other platform reads made as the signed-in person; null without one. */
+export const platformSender = () => sender;
+
 /**
  * Local development outside Command Center: the Vite dev server's platform proxy sends the
  * request with the developer's own sign-in. Only the path, the query and `accept` leave the page.

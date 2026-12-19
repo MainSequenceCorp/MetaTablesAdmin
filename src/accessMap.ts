@@ -15,14 +15,15 @@ export type AccessMapPayload = {
   tables: { uid: string; name: string; kind: string; namespaces: { uid: string; name: string }[];
     related: boolean; viewer_role: AccessRole | null }[];
   principals: { kind: "user" | "team"; uid: string; name: string | null; identity_type: "person" | "workload" | null }[];
-  grants: { uid: string; target_kind: "namespace" | "table"; target_uid: string; principal_kind: "user" | "team";
+  /** A branch grant names its code repository branch, which `principals` does not list (MetaTables ADR 0029). */
+  grants: { uid: string; target_kind: "namespace" | "table"; target_uid: string; principal_kind: "user" | "team" | "branch";
     principal_uid: string; role: AccessRole }[];
   memberships: { team_uid: string; user_uid: string }[];
   unreadable_team_uids: string[];
   relationships: { kind: "foreign_key" | "update_input"; source_table_uid: string; target_table_uid: string; name: string | null }[];
 };
 
-export type AccessNodeKind = "user" | "team" | "namespace" | "table" | "related";
+export type AccessNodeKind = "user" | "team" | "branch" | "namespace" | "table" | "related";
 export type AccessNode = {
   id: string; uid: string; kind: AccessNodeKind; label: string; meta: string; viewer: boolean;
   identity?: "person" | "workload" | null; tableKind?: string; access?: AccessLevel;
@@ -37,14 +38,21 @@ const ROLE: Record<AccessRole, string> = {
 };
 export const accessRoleName = (role: AccessRole | null) => role ? ROLE[role] ?? role : "No role";
 export const accessLevel = (role: AccessRole): AccessLevel => role === "metadata_viewer" || role === "data_viewer" ? "read" : "write";
-export const principalId = (kind: "user" | "team", uid: string) => `${kind}:${uid}`;
+export const principalId = (kind: "user" | "team" | "branch", uid: string) => `${kind}:${uid}`;
+const BRANCH_META = "Branch · its Jobs, API and Agents";
+
+/** Each branch a grant names, labelled by `branchNames` (UID to name) where the platform named it, else by its UID. */
+function branchNodes(payload: AccessMapPayload, branchNames: ReadonlyMap<string, string>) {
+  const uids = [...new Set(payload.grants.filter(grant => grant.principal_kind === "branch").map(grant => grant.principal_uid))];
+  return uids.map(uid => ({ id: principalId("branch", uid), uid, label: branchNames.get(uid) ?? uid }));
+}
 
 export function principalLabel(principal: { kind: "user" | "team"; uid: string; name: string | null }) {
   if (principal.name) return principal.name;
   return principal.kind === "team" ? "Team you can't see" : `User ${principal.uid.slice(0, 8)}`;
 }
 
-export function buildAccessMap(payload: AccessMapPayload): AccessMap {
+export function buildAccessMap(payload: AccessMapPayload, branchNames: ReadonlyMap<string, string> = new Map()): AccessMap {
   const viewerTeams = new Set(payload.viewer.team_uids);
   const unreadable = new Set(payload.unreadable_team_uids);
   const members = new Map<string, number>();
@@ -58,6 +66,8 @@ export function buildAccessMap(payload: AccessMapPayload): AccessMap {
       label: principalLabel(principal), meta: viewer ? `${meta} · ${principal.kind === "team" ? "your Team" : "you"}` : meta,
       viewer, identity: principal.identity_type };
   });
+  for (const branch of branchNodes(payload, branchNames))
+    nodes.push({ ...branch, kind: "branch", meta: BRANCH_META, viewer: false });
   const namespaceId = `namespace:${payload.namespace.uid}`;
   nodes.push({ id: namespaceId, uid: payload.namespace.uid, kind: "namespace", label: payload.namespace.name,
     meta: `Namespace · ${payload.table_count} tables you can see`, viewer: false });
@@ -97,6 +107,7 @@ export type AccessLayout = { boxes: Map<string, AccessBox>; bounds: AccessBox; l
 const COLUMNS: { kind: AccessNodeKind; label: string; width: number }[] = [
   { kind: "user", label: "Users and workloads", width: 250 },
   { kind: "team", label: "Teams", width: 240 },
+  { kind: "branch", label: "Branches", width: 250 },
   { kind: "namespace", label: "Namespace", width: 230 },
   { kind: "table", label: "Tables", width: 260 },
   { kind: "related", label: "Related tables", width: 260 },
@@ -165,12 +176,18 @@ export function traceAccess(map: AccessMap, selectedId: string) {
 }
 
 /** Plain sentences explaining why the selected node has, or gives, access. */
-export function explainAccess(payload: AccessMapPayload, selectedId: string): string[] {
+export function explainAccess(payload: AccessMapPayload, selectedId: string, branchNames: ReadonlyMap<string, string> = new Map()): string[] {
   const label = new Map<string, string>(payload.principals.map(p => [principalId(p.kind, p.uid), principalLabel(p)]));
+  for (const branch of branchNodes(payload, branchNames)) label.set(branch.id, `branch ${branch.label}`);
   const tables = new Map(payload.tables.map(table => [table.uid, table]));
   const target = (grant: AccessMapPayload["grants"][number]) => grant.target_kind === "namespace"
     ? `namespace ${payload.namespace.name}` : tables.get(grant.target_uid)?.name ?? "a table";
   const [kind, uid] = [selectedId.slice(0, selectedId.indexOf(":")), selectedId.slice(selectedId.indexOf(":") + 1)];
+  if (kind === "branch") {
+    const lines = payload.grants.filter(grant => grant.principal_kind === "branch" && grant.principal_uid === uid)
+      .map(grant => `${accessRoleName(grant.role)} on ${target(grant)}, for every Job, API and Agent deployed from it`);
+    return lines.length ? lines : ["No grant here."];
+  }
   if (kind === "user" || kind === "team") {
     const teams = kind === "user" ? payload.memberships.filter(m => m.user_uid === uid).map(m => m.team_uid) : [];
     const lines = payload.grants

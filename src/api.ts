@@ -285,11 +285,14 @@ export type PrincipalSearch = { users: Principal[]; teams: Principal[] };
 export const ACCESS_ROLES = ["metadata_viewer", "data_viewer", "data_writer", "editor", "owner"] as const;
 export type AccessRole = typeof ACCESS_ROLES[number];
 export type AccessObjectKind = "table" | "namespace";
-export type PrincipalKind = "user" | "team";
+/** A branch is a code repository branch: its role goes to every workload deployed from it (MetaTables ADR 0029). */
+export type PrincipalKind = "user" | "team" | "branch";
+/** How a binding was made: by a person, by registering the object, from the earlier model, or by its application's migration. */
+export type GrantSource = "explicit" | "creator" | "converted" | "declared";
 export type AccessAction = { action: string; level: "read" | "use" | "write" | "permissions"; covers: string };
 /** What a role allows, what it can cause and what it does not include: shown before it is granted. */
 export type AccessRoleDefinition = {
-  role: AccessRole; actions: string[]; principals: ("user" | "workload" | "team")[];
+  role: AccessRole; actions: string[]; principals: ("user" | "workload" | "team" | "branch")[];
   summary: string; impact: string; not_included: string;
 };
 /** `GET /access/roles/`: object types, actions and roles with their texts. */
@@ -302,6 +305,8 @@ export type AccessRoleCatalog = {
 export type AccessBinding = {
   uid: string; source: "direct" | "namespace"; principal_kind: PrincipalKind; principal_uid: string; role: AccessRole;
   granted_by_user_uid: string | null; created_at: string | null; updated_at: string | null; namespace_uid?: string;
+  /** Older APIs omit it. */
+  grant_source?: GrantSource;
 };
 /**
  * A binding that gives the caller (or an explained User) access; `admin` and `manager` are computed, never
@@ -309,7 +314,7 @@ export type AccessBinding = {
  */
 export type AccessSource = {
   source: "direct" | "namespace" | "admin" | "manager"; role: AccessRole | null; principal_kind?: PrincipalKind; principal_uid?: string;
-  grant_uid?: string; namespace_uid?: string | null; actions?: string[]; workload_user_uid?: string;
+  grant_uid?: string; namespace_uid?: string | null; actions?: string[]; workload_user_uid?: string; grant_source?: GrantSource;
 };
 /** `GET .../access/me/`: anyone who can see the object. */
 export type MyAccess = { role: AccessRole | null; allowed_actions: string[]; sources: AccessSource[]; revision: string };
