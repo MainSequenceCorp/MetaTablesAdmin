@@ -4,7 +4,7 @@
  */
 import type {
   AccessBinding, AccessChanges, AccessDocument, AccessObjectKind, AccessRole, AccessRoleCatalog, AccessRoleDefinition,
-  AccessSource, Principal, PrincipalKind, PrincipalRef, PrincipalSearch,
+  AccessSource, GrantSource, Principal, PrincipalKind, PrincipalRef, PrincipalSearch,
 } from "./api";
 
 const ORDER: readonly AccessRole[] = ["metadata_viewer", "data_viewer", "data_writer", "editor", "owner"];
@@ -55,9 +55,11 @@ export function withFoundPrincipals<T extends Pick<AccessDocument, "candidate_us
 /**
  * Everyone the panel can name: the candidates, then every principal a binding names. A principal
  * missing from the caller's directory stays listed, so its binding stays visible and revocable.
+ * A bound branch is named by `branchNames` (UID to name) when the platform named it, else by its UID.
  */
 export function principalDirectory(candidates: { users: readonly Principal[]; teams: readonly Principal[] },
-  bound: readonly { principal_kind?: PrincipalKind; principal_uid?: string }[] = [], selfUid?: string): Map<string, DirectoryEntry> {
+  bound: readonly { principal_kind?: PrincipalKind; principal_uid?: string }[] = [], selfUid?: string,
+  branchNames: ReadonlyMap<string, string> = new Map()): Map<string, DirectoryEntry> {
   const entries = new Map<string, DirectoryEntry>();
   for (const [kind, list] of [["user", candidates.users], ["team", candidates.teams]] as const) for (const person of list) {
     entries.set(principalKey(kind, person.uid), { ...person, kind, available: true,
@@ -66,7 +68,10 @@ export function principalDirectory(candidates: { users: readonly Principal[]; te
   for (const { principal_kind, principal_uid } of bound) {
     if (!principal_kind || !principal_uid) continue;
     const key = principalKey(principal_kind, principal_uid);
-    if (!entries.has(key)) entries.set(key, { uid: principal_uid, kind: principal_kind, name: unavailable(principal_kind), available: false });
+    if (entries.has(key)) continue;
+    entries.set(key, principal_kind === "branch"
+      ? { uid: principal_uid, kind: "branch", name: branchNames.get(principal_uid) ?? principal_uid, available: branchNames.has(principal_uid) }
+      : { uid: principal_uid, kind: principal_kind, name: unavailable(principal_kind), available: false });
   }
   const self = selfUid ? entries.get(principalKey("user", selfUid)) : undefined;
   if (self) self.name = self.available ? `${self.name} (you)` : "You";
@@ -76,9 +81,16 @@ export function principalDirectory(candidates: { users: readonly Principal[]; te
 const unavailable = (kind: PrincipalKind) => `Unavailable ${kind === "team" ? "team" : "user"}`;
 
 export function principalName(directory: ReadonlyMap<string, DirectoryEntry>, kind: string, uid: string): string {
-  const principalKind: PrincipalKind = kind === "team" ? "team" : "user";
-  return directory.get(principalKey(principalKind, uid))?.name ?? unavailable(principalKind);
+  const principalKind: PrincipalKind = kind === "team" || kind === "branch" ? kind : "user";
+  return directory.get(principalKey(principalKind, uid))?.name
+    ?? (principalKind === "branch" ? uid : unavailable(principalKind));
 }
+
+const GRANT_SOURCES: Record<GrantSource, string> = {
+  explicit: "Granted", creator: "Creator", converted: "Carried over", declared: "Declared by its application",
+};
+/** How a binding was made, in a word or two; older APIs give no source. */
+export const grantSourceLabel = (source: GrantSource | undefined) => source ? GRANT_SOURCES[source] ?? source : null;
 
 export const isWorkload = (entry: Pick<DirectoryEntry, "identity_type"> | undefined) => entry?.identity_type === "workload";
 
@@ -101,11 +113,11 @@ export const managesCreator = (sources: readonly Pick<AccessSource, "source">[])
  */
 export function grantableRoles(roles: readonly AccessRoleDefinition[], ownRole: AccessRole | null, principal: DirectoryEntry | undefined,
   creatorManager = false) {
-  const principalType = principal?.kind === "team" ? "team" : isWorkload(principal) ? "workload" : "user";
+  const principalType = principal?.kind === "team" || principal?.kind === "branch" ? principal.kind : isWorkload(principal) ? "workload" : "user";
   return roles.map(definition => ({
     definition,
     reason: !creatorManager && roleRank(definition.role) > roleRank(ownRole) ? "Above your own role"
-      : principal && !definition.principals.includes(principalType) ? "Not for workload Users" : null,
+      : principal && !definition.principals.includes(principalType) ? principalType === "branch" ? "Not for branches" : "Not for workload Users" : null,
   }));
 }
 
@@ -138,9 +150,13 @@ export function sourceLabel(source: Pick<AccessSource, "source" | "principal_kin
   if (source.source === "admin") return "Organization admin";
   if (source.source === "manager") return `Manages the creating workload${source.workload_user_uid ? `, ${workloadName(input.directory, source.workload_user_uid)}` : ""}`;
   const through = source.principal_kind === "team" && source.principal_uid
-    ? ` through Team ${principalName(input.directory, "team", source.principal_uid)}` : "";
+    ? ` through Team ${principalName(input.directory, "team", source.principal_uid)}`
+    : source.principal_kind === "branch" && source.principal_uid
+      ? ` through branch ${principalName(input.directory, "branch", source.principal_uid)}` : "";
   // A table can be in several namespaces: the source names the one this role comes from.
   const namespaceName = source.namespace_uid ? input.namespaceNames?.[source.namespace_uid] : undefined;
   if (source.source === "namespace") return `Namespace${namespaceName ? ` ${namespaceName}` : ""}${through}`;
-  return through ? `Team ${principalName(input.directory, "team", source.principal_uid!)}` : "Direct";
+  if (source.principal_kind === "team" && source.principal_uid) return `Team ${principalName(input.directory, "team", source.principal_uid)}`;
+  if (source.principal_kind === "branch" && source.principal_uid) return `Branch ${principalName(input.directory, "branch", source.principal_uid)}`;
+  return "Direct";
 }
