@@ -284,9 +284,12 @@ applies in the Environment of whichever branch is pushed, whatever the Organizat
 named that Environment.
 Automatic deployment is enabled for every commit to the connected repository
 branch. The browser icon uses the same MetaTables mark as the application.
-The workflow's `navigation_link` places the site in Command Center, using the
-single-color mask `public/navigation-icon.svg` of that mark; the platform rejects
-gradients and text in navigation masks.
+The workflow's `navigation_link` places the site in Command Center for everyone in
+the Organization that installed it (`organization_wide`), using the single-color mask
+`public/navigation-icon.svg` of that mark; the platform rejects gradients and text in
+navigation masks. It names no user or Team, because the repository is installed into
+other Organizations, and it grants no access: opening the site still follows its own
+policies.
 The platform supplies the exact trusted host origin as `VITE_COMMAND_CENTER_ORIGIN`
 and sets the gateway's iframe CSP. That variable is platform-reserved; do not
 configure it in frontend environment files or the release's build environment.

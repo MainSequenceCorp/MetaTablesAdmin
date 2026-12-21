@@ -28,8 +28,9 @@ resources:
         icon_key: app-window
         icon_mask_path: public/navigation-icon.svg
         is_enabled: true
+        # Everyone in the Organization that installed MetaTables. The link grants no
+        # access: opening the site still follows its own policies.
         audiences:
-          organization_wide: false
+          organization_wide: true
           team_uids: []
-          user_uids:
-            - e2a4f38a-1b5f-40a3-974f-70bc8f065b3f
+          user_uids: []
