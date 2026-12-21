@@ -1,9 +1,7 @@
 api_version: "3.0.0"
 name: metatables-admin
-# Production deploys from main; development deploys from
-# metatables-admin-development.yaml.
-scope:
-  environments: [production]
+# No scope: the site deploys in the Environment of whichever branch is pushed,
+# next to that Environment's MetaTables API.
 resources:
   - key: metatables-admin
     kind: static_site
@@ -15,7 +13,7 @@ resources:
       output_directory: dist
       routing_mode: spa
       spa_entry_file: /index.html
-      # Names the production MetaTables FastAPI; Django resolves its UID at every build.
+      # Names this Environment's MetaTables FastAPI; the platform resolves its UID at every build.
       build_environment:
         VITE_METATABLES_RESOURCE_RELEASE_UID:
           resource_release:
