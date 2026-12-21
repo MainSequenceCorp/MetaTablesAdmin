@@ -1,9 +1,7 @@
 api_version: "3.0.0"
 name: metatables-admin
-# Production deploys from main; development deploys from
-# metatables-admin-development.yaml.
-scope:
-  environments: [production]
+# No scope: the site deploys in the Environment of whichever branch is pushed,
+# next to that Environment's MetaTables API.
 resources:
   - key: metatables-admin
     kind: static_site
@@ -15,7 +13,7 @@ resources:
       output_directory: dist
       routing_mode: spa
       spa_entry_file: /index.html
-      # Names the production MetaTables FastAPI; Django resolves its UID at every build.
+      # Names this Environment's MetaTables FastAPI; the platform resolves its UID at every build.
       build_environment:
         VITE_METATABLES_RESOURCE_RELEASE_UID:
           resource_release:
@@ -30,8 +28,9 @@ resources:
         icon_key: app-window
         icon_mask_path: public/navigation-icon.svg
         is_enabled: true
+        # Everyone in the Organization that installed MetaTables. The link grants no
+        # access: opening the site still follows its own policies.
         audiences:
-          organization_wide: false
+          organization_wide: true
           team_uids: []
-          user_uids:
-            - e2a4f38a-1b5f-40a3-974f-70bc8f065b3f
+          user_uids: []
