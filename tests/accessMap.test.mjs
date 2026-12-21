@@ -92,3 +92,21 @@ test("explanations name the role and the Team it comes through", () => {
   assert.deepEqual(explainAccess(payload, "team:hidden"), ["Metadata viewer on namespace prices", "You can't see this Team's members."]);
   assert.deepEqual(explainAccess(payload, "table:orders"), ["References prices.daily_close", "Updated from prices.intraday"]);
 });
+
+test("a branch grant is drawn as a branch, named by the platform or by its UID", () => {
+  const branched = { ...payload, grants: [...payload.grants,
+    { uid: "g5", target_kind: "namespace", target_uid: "ns", principal_kind: "branch", principal_uid: "b-orders", role: "editor" },
+    { uid: "g6", target_kind: "table", target_uid: "daily", principal_kind: "branch", principal_uid: "b-unnamed", role: "data_viewer" }] };
+  const map = buildAccessMap(branched, new Map([["b-orders", "orders-service · main"]]));
+  const node = id => map.nodes.find(item => item.id === id);
+  assert.equal(node("branch:b-orders").label, "orders-service · main");
+  assert.equal(node("branch:b-orders").kind, "branch");
+  assert.equal(node("branch:b-unnamed").label, "b-unnamed");
+  assert.ok(map.edges.some(edge => edge.id === "grant:g5" && edge.source === "branch:b-orders" && edge.kind === "write"));
+  assert.ok(map.edges.some(edge => edge.id === "grant:g6" && edge.target === "table:daily" && edge.kind === "read"));
+  assert.ok(layoutAccessMap(map).lanes.some(lane => lane.label === "Branches" && lane.count === 2));
+  assert.ok(traceAccess(map, "branch:b-orders").nodes.has("table:intraday"));
+  assert.deepEqual(explainAccess(branched, "branch:b-orders", new Map([["b-orders", "orders-service · main"]])),
+    ["Editor on namespace prices, for every Job, API and Agent deployed from it"]);
+  assert.ok(explainAccess(branched, "namespace:ns", new Map([["b-orders", "orders-service · main"]])).includes("Editor: branch orders-service · main on every table"));
+});

@@ -71,7 +71,7 @@
   cursor: pointer;
   transition: opacity 160ms ease, box-shadow 160ms ease;
 }
-.mt-anode[data-kind="team"], .mt-anode[data-kind="namespace"] { background: color-mix(in srgb, var(--muted) 55%, var(--card)); }
+.mt-anode[data-kind="team"], .mt-anode[data-kind="branch"], .mt-anode[data-kind="namespace"] { background: color-mix(in srgb, var(--muted) 55%, var(--card)); }
 .mt-anode[data-access="read"] { --mt-amap-kind: var(--mt-amap-read); }
 .mt-anode[data-access="write"] { --mt-amap-kind: var(--mt-amap-write); }
 .mt-anode[data-viewer] { --mt-amap-kind: var(--ring); }

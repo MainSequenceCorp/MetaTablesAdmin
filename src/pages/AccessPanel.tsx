@@ -1,4 +1,4 @@
-import { useImperativeHandle, useRef, useState, type Ref } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { Link } from "react-router-dom";
 import { Field, Input } from "@dev-mainsequence/command-center-sdk/controls";
 import { ApplicationPageStack } from "@dev-mainsequence/command-center-sdk/layout";
@@ -9,9 +9,11 @@ import {
 } from "../api";
 import {
   accessAction, can, canRevoke, catalogFor, grantableRoles, grantChange, isWorkload, managesCreator, parsePrincipalKey,
-  principalDirectory, principalKey, principalName, revokeChange, roleDefinition, roleLabel, sourceLabel, withFoundPrincipals,
-  workloadName, type DirectoryEntry,
+  grantSourceLabel, principalDirectory, principalKey, principalName, revokeChange, roleDefinition, roleLabel, sourceLabel,
+  withFoundPrincipals, workloadName, type DirectoryEntry,
 } from "../accessRoles";
+import { branchLabel, describeBranches, isBranchUid, searchBranches, type BranchName } from "../branchDirectory";
+import { platformSender } from "../platformLogs";
 import { detailPath } from "../navigation";
 import { useRuntimeContext } from "../runtimeContext";
 import { Badge, Button, DetailSection, Facts, formatDate, Picker, RemoteContent, StatePanel, useRemote, type RemoteState } from "../ui";
@@ -20,6 +22,10 @@ import "./sharing.css";
 
 const noneFound: PrincipalSearch = { users: [], teams: [] };
 const SELF = "self";
+
+/** Branches the panel knows: named by the platform, or found or pasted by their UID. */
+type Branches = { names: ReadonlyMap<string, BranchName>; uids: readonly string[] };
+const DECLARED_NOTE = "Removing it lasts only until the application's next migration that still declares it.";
 
 type Pending =
   | { type: "grant"; key: string; role: AccessRole; current: AccessRole | null }
@@ -45,6 +51,21 @@ export function AccessPanel({ kind, uid, namespaces, onNamespacesChanged }: {
     async signal => ({ read: mayRead, document: mayRead ? await metaTablesApi.access(kind, uid, signal) : null }));
   const [found, setFound] = useState<PrincipalSearch>(noneFound);
   const [message, setMessage] = useState<string | null>(null);
+  const [branches, setBranches] = useState<Branches>({ names: new Map(), uids: [] });
+  const addBranches = (named: readonly BranchName[], uids: readonly string[] = []) => setBranches(current => ({
+    names: new Map([...current.names, ...named.map(branch => [branch.uid, branch] as const)]),
+    uids: [...new Set([...current.uids, ...uids, ...named.map(branch => branch.uid)])],
+  }));
+  // Bound branches are named by the platform when the host serves that read.
+  const loaded = access.status === "ready" ? access.data.document : null;
+  const boundBranches = [...new Set([...(loaded?.bindings ?? []), ...(loaded?.inherited ?? [])]
+    .filter(binding => binding.principal_kind === "branch").map(binding => binding.principal_uid))].sort().join(",");
+  useEffect(() => {
+    if (!boundBranches) return;
+    const controller = new AbortController();
+    describeBranches(platformSender(), boundBranches.split(","), controller.signal).then(names => addBranches([...names.values()])).catch(() => {});
+    return () => controller.abort();
+  }, [boundBranches]);
 
   const reload = (note: string | null = null) => { setMessage(note); setGeneration(value => value + 1); };
   const state: RemoteState<{ catalog: AccessRoleCatalog; me: MyAccess; document: AccessDocument | null }> =
@@ -61,22 +82,27 @@ export function AccessPanel({ kind, uid, namespaces, onNamespacesChanged }: {
         onNamespacesChanged={(next, note) => { onNamespacesChanged?.(next); reload(note); }}
         catalog={data.catalog} me={data.me} document={data.document} callerUid={runtime.user_uid}
         found={found} onFound={result => setFound(current => ({ users: [...current.users, ...result.users], teams: [...current.teams, ...result.teams] }))}
+        branches={branches} onBranches={addBranches} environmentUid={runtime.hosted_environment?.uid ?? null}
         onChanged={reload} />}</RemoteContent>
     </DetailSection>
   </ApplicationPageStack>;
 }
 
-function AccessContent({ kind, uid, namespaces, onNamespacesChanged, catalog, me, document, callerUid, found, onFound, onChanged }: {
+function AccessContent({ kind, uid, namespaces, onNamespacesChanged, catalog, me, document, callerUid, found, onFound,
+  branches, onBranches, environmentUid, onChanged }: {
   kind: AccessObjectKind; uid: string; namespaces?: TableNamespace[];
   onNamespacesChanged: (namespaces: TableNamespace[], message: string) => void; catalog: AccessRoleCatalog; me: MyAccess;
   document: AccessDocument | null; callerUid?: string; found: PrincipalSearch;
-  onFound: (result: PrincipalSearch) => void; onChanged: (message: string | null) => void;
+  onFound: (result: PrincipalSearch) => void; branches: Branches; onBranches: (named: readonly BranchName[], uids?: readonly string[]) => void;
+  environmentUid: string | null; onChanged: (message: string | null) => void;
 }) {
   const roles = catalogFor(catalog, kind).roles;
   const namespaceNames = Object.fromEntries((namespaces ?? []).map(namespace => [namespace.uid, namespace.name]));
   const candidates = withFoundPrincipals({ candidate_users: document?.candidate_users ?? [], candidate_teams: document?.candidate_teams ?? [] }, found);
-  const bound = [...(document?.bindings ?? []), ...(document?.inherited ?? []), ...me.sources];
-  const directory = principalDirectory({ users: candidates.candidate_users, teams: candidates.candidate_teams }, bound, callerUid);
+  const bound = [...(document?.bindings ?? []), ...(document?.inherited ?? []), ...me.sources,
+    ...branches.uids.map(branchUid => ({ principal_kind: "branch" as const, principal_uid: branchUid }))];
+  const branchNames = new Map([...branches.names].map(([branchUid, name]) => [branchUid, branchLabel(branchUid, name)]));
+  const directory = principalDirectory({ users: candidates.candidate_users, teams: candidates.candidate_teams }, bound, callerUid, branchNames);
   const canManage = document?.can_manage === true;
   const creatorManager = managesCreator(me.sources);
   const creatorUid = document?.created_by_workload_uid ?? null;
@@ -86,6 +112,10 @@ function AccessContent({ kind, uid, namespaces, onNamespacesChanged, catalog, me
   const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
   const grantForm = useRef<GrantFormHandle>(null);
+  const branchForm = useRef<GrantFormHandle>(null);
+  // A branch's binding gives its role to every workload deployed from it.
+  const branchGrants = canManage && catalogFor(catalog, kind).roles.some(role => role.principals.includes("branch"));
+  const declared = (key: string) => document?.bindings.find(binding => principalKey(binding.principal_kind, binding.principal_uid) === key)?.grant_source === "declared";
 
   async function apply(changes: AccessChanges, done: string) {
     setWorking(true); setError(null); setConflict(false);
@@ -100,22 +130,28 @@ function AccessContent({ kind, uid, namespaces, onNamespacesChanged, catalog, me
     if (!pending) return;
     const principal = parsePrincipalKey(pending.key);
     const name = principalName(directory, principal.principal_kind, principal.principal_uid);
+    const subject = principal.principal_kind === "branch" ? `The branch ${name}` : name;
     const self = principal.principal_kind === "user" && principal.principal_uid === callerUid;
     return pending.type === "grant"
-      ? apply(grantChange(revision, principal, pending.role), `${name} now holds ${roleLabel(pending.role)}.`)
-      : apply(revokeChange(revision, principal), `${self ? "You no longer hold" : `${name} no longer holds`} ${roleLabel(pending.role)} here.`);
+      ? apply(grantChange(revision, principal, pending.role), `${subject} now holds ${roleLabel(pending.role)}.`)
+      : apply(revokeChange(revision, principal), `${self ? "You no longer hold" : `${subject} no longer holds`} ${roleLabel(pending.role)} here.`);
   }
 
   const pendingPrincipal = pending ? parsePrincipalKey(pending.key) : null;
   const pendingName = pendingPrincipal ? principalName(directory, pendingPrincipal.principal_kind, pendingPrincipal.principal_uid) : "";
   const pendingSelf = pendingPrincipal?.principal_kind === "user" && pendingPrincipal.principal_uid === callerUid;
+  const pendingBranch = pendingPrincipal?.principal_kind === "branch";
   const pendingDefinition = pending ? roleDefinition(catalog, kind, pending.role) : null;
   const bindingColumns = (actions: boolean) => [
-    { id: "principal", header: "User or Team", importance: "primary" as const, renderCell: (binding: AccessBinding) => <PrincipalCell entry={directory.get(principalKey(binding.principal_kind, binding.principal_uid))} /> },
+    { id: "principal", header: "Who", importance: "primary" as const, renderCell: (binding: AccessBinding) => <PrincipalCell entry={directory.get(principalKey(binding.principal_kind, binding.principal_uid))} /> },
     { id: "role", header: "Role", importance: "primary" as const, renderCell: (binding: AccessBinding) => <RoleCell role={binding.role} summary={roleDefinition(catalog, kind, binding.role)?.summary} /> },
-    { id: "source", header: "Source", importance: "secondary" as const, renderCell: (binding: AccessBinding) => binding.source === "namespace"
-      ? <>{"Namespace "}{binding.namespace_uid ? <Link to={detailPath("namespaces", binding.namespace_uid, "permissions")}>{namespaceNames[binding.namespace_uid] ?? "namespace"}</Link> : null}</>
-      : "Direct" },
+    { id: "source", header: "Source", importance: "secondary" as const, renderCell: (binding: AccessBinding) => <span className="access-principal">
+      <span>{binding.source === "namespace"
+        ? <>{"Namespace "}{binding.namespace_uid ? <Link to={detailPath("namespaces", binding.namespace_uid, "permissions")}>{namespaceNames[binding.namespace_uid] ?? "namespace"}</Link> : null}</>
+        : "Direct"}</span>
+      {grantSourceLabel(binding.grant_source) && <small className="muted">{grantSourceLabel(binding.grant_source)}</small>}
+      {binding.grant_source === "declared" && binding.source === "direct" && actions && <small className="muted">{DECLARED_NOTE}</small>}
+    </span> },
     { id: "granted-by", header: "Granted by", importance: "secondary" as const, renderCell: (binding: AccessBinding) => binding.granted_by_user_uid ? principalName(directory, "user", binding.granted_by_user_uid) : "System" },
     { id: "when", header: "When", importance: "tertiary" as const, renderCell: (binding: AccessBinding) => formatDate(binding.updated_at ?? binding.created_at) },
     ...(actions ? [{ id: "actions", header: "Actions", importance: "secondary" as const, renderCell: (binding: AccessBinding) => {
@@ -123,7 +159,7 @@ function AccessContent({ kind, uid, namespaces, onNamespacesChanged, catalog, me
       const revocable = canRevoke(binding, { canManage, callerUid, directory });
       const changeable = canManage || isWorkload(directory.get(key)) && directory.get(key)?.managed_by_caller === true;
       return <div className="sharing-status">
-        {changeable && <Button size="small" disabled={working} onClick={() => grantForm.current?.edit(key, binding.role)}>Change role</Button>}
+        {changeable && <Button size="small" disabled={working} onClick={() => (binding.principal_kind === "branch" ? branchForm : grantForm).current?.edit(key, binding.role)}>Change role</Button>}
         {revocable && <Button size="small" variant="secondary" disabled={working} onClick={() => setPending({ type: "revoke", key, role: binding.role })}>Revoke</Button>}
       </div>;
     } }] : []),
@@ -150,14 +186,20 @@ function AccessContent({ kind, uid, namespaces, onNamespacesChanged, catalog, me
     <GrantForm ref={grantForm} kind={kind} catalog={catalog} me={me} directory={directory} canManage={canManage} creatorManager={creatorManager}
       bindings={document?.bindings ?? []} disabled={working} onFound={onFound}
       onReview={(key, role, current) => setPending({ type: "grant", key, role, current })} />
+    {branchGrants && <BranchGrantForm ref={branchForm} kind={kind} catalog={catalog} me={me} directory={directory} creatorManager={creatorManager}
+      bindings={document?.bindings ?? []} disabled={working} environmentUid={environmentUid} onBranches={onBranches}
+      onReview={(key, role, current) => setPending({ type: "grant", key, role, current })} />}
     <ExplainAccess kind={kind} uid={uid} catalog={catalog} directory={directory} others={Boolean(document)} namespaceNames={namespaceNames}
       callerUid={callerUid} creatorUid={creatorUid} />
     {kind === "table" && document && <AccessHistory uid={uid} directory={directory} />}
     {pending && pendingDefinition && <ResourceActionConfirmationDialog
-      actionLabel={pending.type === "grant" ? `Grant ${roleLabel(pending.role)} to ${pendingName}` : pendingSelf ? `Remove your ${roleLabel(pending.role)} role` : `Revoke ${pendingName}'s ${roleLabel(pending.role)} role`}
+      actionLabel={pending.type === "grant" ? `Grant ${roleLabel(pending.role)} to ${pendingBranch ? `branch ${pendingName}` : pendingName}` : pendingSelf ? `Remove your ${roleLabel(pending.role)} role`
+        : pendingBranch ? `Revoke branch ${pendingName}'s ${roleLabel(pending.role)} role` : `Revoke ${pendingName}'s ${roleLabel(pending.role)} role`}
       title={pending.type === "grant" ? `Grant ${roleLabel(pending.role)}` : `Revoke ${roleLabel(pending.role)}`}
-      description={pending.type === "grant" ? pendingDefinition.summary
-        : `${pendingSelf ? "You lose" : `${pendingName} loses`} the ${roleLabel(pending.role)} role on this ${kind}. Roles through Teams${kind === "table" ? " or its namespaces" : ""} still apply.`}
+      description={pending.type === "grant"
+        ? pendingBranch ? `Every Job, API and Agent deployed from branch ${pendingName} gets this role. ${pendingDefinition.summary}` : pendingDefinition.summary
+        : pendingBranch ? `Every Job, API and Agent deployed from branch ${pendingName} loses the ${roleLabel(pending.role)} role on this ${kind}.${declared(pending.key) ? ` ${DECLARED_NOTE}` : ""}`
+          : `${pendingSelf ? "You lose" : `${pendingName} loses`} the ${roleLabel(pending.role)} role on this ${kind}. Roles through Teams${kind === "table" ? " or its namespaces" : ""} still apply.`}
       warning={pending.type === "grant" ? pendingDefinition.impact : undefined}
       selectionLabel={pending.type === "grant" && pending.current ? `Replaces ${pendingName}'s current role, ${roleLabel(pending.current)}.` : undefined}
       tone={pending.type === "revoke" ? "danger" : "default"} confirmationValue="" onConfirmationValueChange={() => {}}
@@ -170,6 +212,8 @@ function AccessContent({ kind, uid, namespaces, onNamespacesChanged, catalog, me
 
 function PrincipalCell({ entry }: { entry?: DirectoryEntry }) {
   if (!entry) return <>Unavailable user</>;
+  if (entry.kind === "branch") return <span className="access-principal"><strong>{entry.name}</strong>
+    <small className="muted">{entry.available ? "Branch: its Jobs, API and Agents" : "Branch, by its UID"}</small></span>;
   const kind = entry.kind === "team" ? "Team" : !entry.available ? "Not in your directory" : isWorkload(entry) ? "Workload" : "Person";
   return <span className="access-principal"><strong>{entry.name}</strong><small className="muted">{kind}</small></span>;
 }
@@ -232,7 +276,7 @@ function GrantForm({ ref, kind, catalog, me, directory, canManage, creatorManage
   // Without set_access, a caller grants only to the workloads they manage, up to their own role.
   if (!canManage && !me.role) return null;
   const current = new Map(bindings.map(binding => [principalKey(binding.principal_kind, binding.principal_uid), binding.role]));
-  const people = [...directory.entries()].filter(([, entry]) => entry.available && (canManage || isWorkload(entry) && entry.managed_by_caller === true))
+  const people = [...directory.entries()].filter(([, entry]) => entry.available && entry.kind !== "branch" && (canManage || isWorkload(entry) && entry.managed_by_caller === true))
     .sort(([, a], [, b]) => Number(a.kind === "team") - Number(b.kind === "team") || a.name.localeCompare(b.name));
   const entry = principal ? directory.get(principal) : undefined;
   const options = grantableRoles(catalogFor(catalog, kind).roles, me.role, entry, creatorManager);
@@ -252,11 +296,13 @@ function GrantForm({ ref, kind, catalog, me, directory, canManage, creatorManage
   }
 
   return <div ref={anchor}><DetailSection title="Grant or change a role" titleAs="h3" description={creatorManager
-    ? "Choose a person, workload or Team and a role. As a manager of the workload that created this namespace, you can grant any role; owner goes only to people and Teams."
-    : canManage ? "Choose a person, workload or Team and a role. Granting replaces the role they hold here."
+    ? `${RULE} As a manager of the workload that created this namespace, you can grant any role; owner goes only to people and Teams.`
+    : canManage ? `${RULE} Granting replaces the role they hold here.`
       : "You can grant a role to the workloads you manage, up to your own role."}>
     <form className="sharing-search" aria-label="Directory search" onSubmit={event => { event.preventDefault(); void find(); }}>
-      <Field label="Find people, Teams or workloads" description="Search by name or email, or by a Job, release or Agent name.">
+      <Field label="Find people, Teams or workloads" description={canManage
+        ? "Search by name or email. Find a single Job, release or Agent by its name only when it needs a different role from its branch."
+        : "Search by a Job, release or Agent name."}>
         <Input value={query} maxLength={200} disabled={searching || disabled} onChange={event => setQuery(event.target.value)} />
       </Field>
       <Button type="submit" pending={searching} disabled={!query.trim() || searching || disabled}>Find</Button>
@@ -279,6 +325,87 @@ function GrantForm({ ref, kind, catalog, me, directory, canManage, creatorManage
       <Button variant="primary" disabled={disabled || !principal || !chosen || current.get(principal) === chosen.role}
         onClick={() => principal && chosen && onReview(principal, chosen.role, current.get(principal) ?? null)}>Review grant</Button>
       {principal && chosen && current.get(principal) === chosen.role && <span className="muted">They already hold this role.</span>}
+    </div>
+  </DetailSection></div>;
+}
+
+const RULE = "People get a role themselves or through a Team. An application's Jobs, API and Agents get theirs through their branch.";
+
+/**
+ * Grants a role to a code repository branch (MetaTables ADR 0029): found by its repository or git
+ * branch name where the platform names branches here, or pasted by its UID. A branch is never offered owner.
+ */
+function BranchGrantForm({ ref, kind, catalog, me, directory, creatorManager, bindings, disabled, environmentUid, onBranches, onReview }: {
+  ref: Ref<GrantFormHandle>; kind: AccessObjectKind; catalog: AccessRoleCatalog; me: MyAccess;
+  directory: ReadonlyMap<string, DirectoryEntry>; creatorManager: boolean; bindings: readonly AccessBinding[]; disabled: boolean;
+  environmentUid: string | null; onBranches: (named: readonly BranchName[], uids?: readonly string[]) => void;
+  onReview: (key: string, role: AccessRole, current: AccessRole | null) => void;
+}) {
+  const [principal, setPrincipal] = useState<string | null>(null);
+  const [role, setRole] = useState<AccessRole | null>(null);
+  const [query, setQuery] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const anchor = useRef<HTMLDivElement>(null);
+  useImperativeHandle(ref, () => ({
+    edit: (key, current) => { setPrincipal(key); setRole(current); anchor.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }); },
+  }), []);
+  const current = new Map(bindings.map(binding => [principalKey(binding.principal_kind, binding.principal_uid), binding.role]));
+  const branches = [...directory.entries()].filter(([, entry]) => entry.kind === "branch")
+    .sort(([, a], [, b]) => Number(b.available) - Number(a.available) || a.name.localeCompare(b.name));
+  const entry = principal ? directory.get(principal) : undefined;
+  const options = grantableRoles(catalogFor(catalog, kind).roles, me.role, entry ?? { uid: "", name: "", kind: "branch", available: false }, creatorManager)
+    .filter(({ definition }) => definition.principals.includes("branch"));
+  const chosen = options.find(option => option.definition.role === role && !option.reason)?.definition ?? null;
+
+  async function find() {
+    const text = query.trim();
+    if (!text || searching) return;
+    setSearching(true); setNote(null);
+    try {
+      if (isBranchUid(text)) {
+        const uid = text.toLowerCase();
+        const named = await describeBranches(platformSender(), [uid]);
+        onBranches([...named.values()], [uid]);
+        const key = principalKey("branch", uid);
+        setPrincipal(key); setRole(current.get(key) ?? null);
+        setNote(named.has(uid) ? `Chosen: ${branchLabel(uid, named.get(uid))}.` : "Chosen by its UID. Its name is not available here.");
+        return;
+      }
+      const result = await searchBranches(platformSender(), text, environmentUid);
+      if (result.status === "unavailable") { setNote("Branch names cannot be read here. Paste the branch UID instead."); return; }
+      onBranches(result.branches);
+      setNote(result.branches.length ? `${result.branches.length} found. Choose one under Branch.` : `No branch you can see matches “${text}”.`);
+    } catch (cause) { setNote(cause instanceof Error ? cause.message : "Search failed."); }
+    finally { setSearching(false); }
+  }
+
+  return <div ref={anchor}><DetailSection title="Grant to an application's branch" titleAs="h3"
+    description="Every Job, API and Agent deployed from the branch gets the role, also after it is renamed or redeployed. A branch never gets owner.">
+    <form className="sharing-search" aria-label="Branch search" onSubmit={event => { event.preventDefault(); void find(); }}>
+      <Field label="Find a branch" description="Search by repository or git branch name, or paste the branch UID.">
+        <Input value={query} maxLength={200} disabled={searching || disabled} onChange={event => setQuery(event.target.value)} />
+      </Field>
+      <Button type="submit" pending={searching} disabled={!query.trim() || searching || disabled}>Find</Button>
+      {note && <p className="muted" role="status">{note}</p>}
+    </form>
+    <div className="access-grant">
+      <Field label="Branch"><Picker mode="single" ariaLabel="Branch to grant" value={principal} searchable fullWidth disabled={disabled}
+        emptyMessage="No branch yet. Find one above, or paste its UID."
+        options={branches.map(([key, branch]) => ({ value: key, label: branch.name,
+          subtitle: branch.available ? "Branch" : "Branch UID",
+          meta: current.has(key) ? roleLabel(current.get(key)) : undefined }))}
+        onValueChange={value => { setPrincipal(value); setRole(current.get(value) ?? null); }} /></Field>
+      <Field label="Role"><Picker mode="single" ariaLabel="Role to grant the branch" value={role} fullWidth disabled={disabled || !principal}
+        options={options.map(({ definition, reason }) => ({ value: definition.role, label: roleLabel(definition.role),
+          subtitle: reason ?? definition.summary, disabled: Boolean(reason) }))}
+        onValueChange={value => setRole(value as AccessRole)} /></Field>
+    </div>
+    {chosen && <RoleTexts definition={chosen} />}
+    <div className="sharing-status">
+      <Button variant="primary" disabled={disabled || !principal || !chosen || current.get(principal) === chosen.role}
+        onClick={() => principal && chosen && onReview(principal, chosen.role, current.get(principal) ?? null)}>Review grant</Button>
+      {principal && chosen && current.get(principal) === chosen.role && <span className="muted">The branch already holds this role.</span>}
     </div>
   </DetailSection></div>;
 }
@@ -349,11 +476,12 @@ function AccessHistory({ uid, directory }: { uid: string; directory: ReadonlyMap
 export function AccessEventTable({ events, directory = new Map() }: { events: AccessEvent[]; directory?: ReadonlyMap<string, DirectoryEntry> }) {
   const name = (value: string | null) => value ? roleLabel(value as AccessRole) : "No role";
   const who = (kind: string, uid: string) => {
+    if (kind === "branch") return `Branch ${principalName(directory, "branch", uid)}`;
     const entry = directory.get(principalKey(kind === "team" ? "team" : "user", uid));
     return entry?.available ? entry.name : `${kind === "team" ? "Team" : "User"} ${uid}`;
   };
   return <DataTable items={events} getId={event => event.uid} presentation="auto" emptyContent="No role changes recorded." columns={[
-    { id: "principal", header: "User or Team", importance: "primary", renderCell: event => who(event.principal_kind, event.principal_uid) },
+    { id: "principal", header: "Who", importance: "primary", renderCell: event => who(event.principal_kind, event.principal_uid) },
     { id: "change", header: "Change", importance: "secondary", renderCell: event => `${name(event.previous_access)} → ${name(event.new_access)}` },
     { id: "actor", header: "Changed by", importance: "secondary", renderCell: event => event.actor_user_uid ? who("user", event.actor_user_uid) : "System" },
     { id: "date", header: "When", importance: "secondary", renderCell: event => formatDate(event.created_at) },

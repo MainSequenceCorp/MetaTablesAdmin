@@ -7,13 +7,15 @@ import {
   Background, BackgroundVariant, getViewportForBounds, Handle, MarkerType, Panel, Position, ReactFlow, useStore,
   type Edge, type Node, type NodeProps, type ReactFlowInstance,
 } from "@xyflow/react";
-import { ArrowUpRight, Bot, Layers3, Link2, Maximize, RefreshCw, Table2, User, Users, ZoomIn, ZoomOut } from "lucide-react";
+import { ArrowUpRight, Bot, GitBranch, Layers3, Link2, Maximize, RefreshCw, Table2, User, Users, ZoomIn, ZoomOut } from "lucide-react";
 import { Link } from "react-router-dom";
 import {
   accessRoleName, buildAccessMap, explainAccess, layoutAccessMap, traceAccess,
   type AccessEdge, type AccessLane, type AccessMapPayload, type AccessNode,
 } from "../accessMap";
 import { metaTablesApi } from "../api";
+import { branchLabel, describeBranches } from "../branchDirectory";
+import { platformSender } from "../platformLogs";
 import { TimeIndexMetaTableIcon } from "../metatablesNavigation";
 import { detailPath } from "../navigation";
 import { useChartColors } from "../useChartColors";
@@ -24,7 +26,7 @@ type FlowNode = Node<{ node: AccessNode; state: "idle" | "dim" | "lit" | "select
 const tablePath = (node: AccessNode) => detailPath(node.tableKind === "time_index" ? "time-index-meta-tables" : "tables", node.uid);
 
 function NodeIcon({ node }: { node: AccessNode }) {
-  const Icon = node.kind === "team" ? Users : node.kind === "namespace" ? Layers3
+  const Icon = node.kind === "team" ? Users : node.kind === "branch" ? GitBranch : node.kind === "namespace" ? Layers3
     : node.kind === "user" ? node.identity === "workload" ? Bot : User
     : node.tableKind === "time_index" ? TimeIndexMetaTableIcon : node.kind === "related" ? Link2 : Table2;
   return <Icon aria-hidden="true" size={18} className="mt-anode__icon" />;
@@ -35,7 +37,7 @@ const AccessFlowNode = memo(function AccessFlowNode({ data }: NodeProps<FlowNode
   const table = node.kind === "table" || node.kind === "related";
   // The box handles its own click (its node keeps pointer events): React Flow reports no node click while nodes can't be selected or dragged.
   return <div className="mt-anode" onClick={() => onSelect(node.id)} data-kind={node.kind} data-state={state} data-viewer={node.viewer || undefined} data-access={node.access} title={`${node.label}: ${node.meta}`}>
-    {node.kind !== "user" && <Handle id="in" className="mt-anode__handle" isConnectable={false} position={Position.Left} type="target" />}
+    {node.kind !== "user" && node.kind !== "branch" && <Handle id="in" className="mt-anode__handle" isConnectable={false} position={Position.Left} type="target" />}
     <NodeIcon node={node} />
     <span className="mt-anode__text">
       <span className="mt-anode__label">{node.label}</span>
@@ -73,7 +75,17 @@ export function AccessMapTab({ uid }: { uid: string }) {
 
 export function AccessMapCanvas({ payload }: { payload: AccessMapPayload }) {
   const [readColor, writeColor] = useChartColors();
-  const map = useMemo(() => buildAccessMap(payload), [payload]);
+  const [branches, setBranches] = useState<ReadonlyMap<string, string>>(new Map());
+  // Branches are named by the platform when the host serves that read; otherwise by their UID.
+  const branchUids = [...new Set(payload.grants.filter(grant => grant.principal_kind === "branch").map(grant => grant.principal_uid))].sort().join(",");
+  useEffect(() => {
+    if (!branchUids) return;
+    const controller = new AbortController();
+    describeBranches(platformSender(), branchUids.split(","), controller.signal)
+      .then(names => setBranches(new Map([...names].map(([uid, name]) => [uid, branchLabel(uid, name)])))).catch(() => {});
+    return () => controller.abort();
+  }, [branchUids]);
+  const map = useMemo(() => buildAccessMap(payload, branches), [payload, branches]);
   const layout = useMemo(() => layoutAccessMap(map), [map]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [flow, setFlow] = useState<ReactFlowInstance<FlowNode, Edge> | null>(null);
@@ -81,7 +93,7 @@ export function AccessMapCanvas({ payload }: { payload: AccessMapPayload }) {
   const canvasRef = useRef<HTMLDivElement>(null);
   const selected = map.nodes.find(node => node.id === selectedId) ?? null;
   const trace = useMemo(() => selectedId ? traceAccess(map, selectedId) : null, [map, selectedId]);
-  const explanation = useMemo(() => selectedId ? explainAccess(payload, selectedId) : [], [payload, selectedId]);
+  const explanation = useMemo(() => selectedId ? explainAccess(payload, selectedId, branches) : [], [payload, selectedId, branches]);
   const kinds = new Map(map.nodes.map(node => [node.id, node.kind]));
   const select = useCallback((id: string) => setSelectedId(current => current === id ? null : id), []);
 
@@ -123,7 +135,8 @@ export function AccessMapCanvas({ payload }: { payload: AccessMapPayload }) {
     return () => observer.disconnect();
   }, [fit]);
 
-  const counts = { principals: payload.principals.length, grants: payload.grants.length };
+  const branchCount = map.nodes.filter(node => node.kind === "branch").length;
+  const counts = { principals: payload.principals.length + branchCount, grants: payload.grants.length };
   return <ApplicationPageStack>
     <div className="mt-amap" data-zoom={zoom < 0.45 ? "far" : "near"}
       style={{ "--mt-amap-read": readColor, "--mt-amap-write": writeColor } as CSSProperties}
@@ -136,7 +149,7 @@ export function AccessMapCanvas({ payload }: { payload: AccessMapPayload }) {
       }}>
       <div className="mt-amap__toolbar">
         <span className="mt-amap__summary" role="status">
-          {`${payload.table_count} tables · ${counts.principals} users and Teams · ${counts.grants} roles granted`}
+          {`${payload.table_count} tables · ${counts.principals} ${branchCount ? "users, Teams and branches" : "users and Teams"} · ${counts.grants} roles granted`}
           {payload.tables_truncated && ` · showing the first ${payload.tables.filter(table => !table.related).length}`}
         </span>
         <div className="mt-amap__controls" role="group" aria-label="Access map view">
@@ -173,10 +186,10 @@ export function AccessMapCanvas({ payload }: { payload: AccessMapPayload }) {
           <span><i data-edge="member" />Team member</span><span><i data-edge="contains" />In the namespace</span>
           <span><i data-edge="relation" />Relationship</span>
         </span>
-        <span>{selected ? "Highlighted: everything it reaches and everything that reaches it · Esc to clear" : "Select a user, Team, namespace or table to trace its access."}</span>
+        <span>{selected ? "Highlighted: everything it reaches and everything that reaches it · Esc to clear" : "Select a user, Team, branch, namespace or table to trace its access."}</span>
       </div>
       <div className="mt-amap__rules" aria-label="How access works">
-        <span><Badge tone="success">Enforced</Badge>Creating a table here needs editor or owner on the namespace, directly or through a Team.</span>
+        <span><Badge tone="success">Enforced</Badge>Creating a table here needs editor or owner on the namespace, directly, through a Team or through the application's branch.</span>
         <span><Badge tone="success">Enforced</Badge>Reading a table needs data viewer, and writing its rows data writer, on it or on its namespace, in the API and in the database.</span>
         <span><Badge tone="warning">Not enforced</Badge>Which project uses this namespace. One namespace per application is a recommendation.</span>
       </div>
