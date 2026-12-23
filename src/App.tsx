@@ -26,7 +26,7 @@ import { SecurityPage } from "./pages/SecurityPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { CallerIdentity } from "./CallerIdentity";
 import { DataSourceConfigurationError, RuntimeContextProvider, useRuntimeContext } from "./runtimeContext";
-import { embedOriginMismatch } from "./embedOrigin";
+import { embedOriginMismatch, trustedCommandCenterOrigins } from "./embedOrigin";
 
 type PageResource = Resource;
 type RuntimeState = { status: "loading" | "ready" | "error"; message: string; generation: number };
@@ -54,15 +54,12 @@ function useMetaTablesRuntime(): RuntimeState & { host: HostConnection } {
       setState({ status: "error", message: "This deployed site needs the trusted Command Center embed to reach the MetaTables API.", generation: 0 });
       return;
     }
-    const hostOrigin = import.meta.env.VITE_COMMAND_CENTER_ORIGIN?.trim();
+    const hostOrigins = trustedCommandCenterOrigins(
+      import.meta.env.VITE_COMMAND_CENTER_ORIGINS,
+      import.meta.env.VITE_COMMAND_CENTER_ORIGIN,
+    );
     const releaseUid = import.meta.env.VITE_METATABLES_RESOURCE_RELEASE_UID?.trim();
-    let validOrigin = false;
-    try {
-      const url = hostOrigin ? new URL(hostOrigin) : null;
-      validOrigin = Boolean(url && ["http:", "https:"].includes(url.protocol) && url.origin === hostOrigin);
-    }
-    catch { validOrigin = false; }
-    if (!validOrigin || !hostOrigin) {
+    if (hostOrigins.length === 0) {
       setState({ status: "error", message: "The platform did not supply a valid Command Center origin for this Vite deployment.", generation: 0 });
       return;
     }
@@ -70,7 +67,7 @@ function useMetaTablesRuntime(): RuntimeState & { host: HostConnection } {
       setState({ status: "error", message: "This site is not bound to a deployed MetaTables API release yet.", generation: 0 });
       return;
     }
-    const mismatch = embedOriginMismatch(hostOrigin, window.location.ancestorOrigins);
+    const mismatch = embedOriginMismatch(hostOrigins, window.location.ancestorOrigins);
     if (mismatch) {
       setState({ status: "error", message: mismatch, generation: 0 });
       return;
@@ -78,7 +75,7 @@ function useMetaTablesRuntime(): RuntimeState & { host: HostConnection } {
     let receivedContext = false;
     const client = createStaticSiteIframeClient({
       channel: "mainsequence.metatables-admin",
-      hostOrigin,
+      hostOrigins,
       parentWindow: window.parent,
       onContext(context) {
         const userChanged = userUid.current !== context.userUid;
@@ -99,7 +96,7 @@ function useMetaTablesRuntime(): RuntimeState & { host: HostConnection } {
     const handleMessage = (event: MessageEvent<unknown>) => client.handleMessage(event);
     window.addEventListener("message", handleMessage);
     const timeout = window.setTimeout(() => {
-      if (!receivedContext) setState({ status: "error", message: `Command Center at ${hostOrigin} did not initialize this embed.`, generation: 0 });
+      if (!receivedContext) setState({ status: "error", message: `Command Center at ${hostOrigins.join(" or ")} did not initialize this embed.`, generation: 0 });
     }, 10000);
     client.announceReady();
     return () => {
