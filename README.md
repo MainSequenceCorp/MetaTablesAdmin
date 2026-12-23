@@ -290,15 +290,19 @@ the Organization that installed it (`organization_wide`), using the single-color
 navigation masks. It names no user or Team, because the repository is installed into
 other Organizations, and it grants no access: opening the site still follows its own
 policies.
-The platform supplies the exact trusted host origin as `VITE_COMMAND_CENTER_ORIGIN`
-and sets the gateway's iframe CSP. That variable is platform-reserved; do not
-configure it in frontend environment files or the release's build environment.
-The value is fixed at build time, from the platform's `COMMAND_CENTER_TRUSTED_ORIGIN`.
-A site opened by a different Command Center origin never connects, so the Admin
-compares the trusted origin with its real parent (`location.ancestorOrigins`) and names
-both when they differ. Correct the platform setting, then redeploy the site. Where the
-browser does not report the parent, the 10-second handshake timeout names the trusted
-origin instead.
+The platform supplies the trusted host origins and sets the iframe CSP of the site's
+address. `VITE_COMMAND_CENTER_ORIGINS` lists every address of the platform's Command
+Center, comma-separated and the main one first, and `VITE_COMMAND_CENTER_ORIGIN` is the
+main one alone; an earlier platform sets only the second. Both variables are
+platform-reserved; do not configure them in frontend environment files or the release's
+build environment. The values are fixed at build time, from the platform's
+`COMMAND_CENTER_TRUSTED_ORIGIN` and `COMMAND_CENTER_ADDITIONAL_TRUSTED_ORIGINS`.
+The Admin opens from each listed address. A site opened by any other Command Center
+origin never connects, so the Admin compares the trusted origins with its real parent
+(`location.ancestorOrigins`) and names them when the parent is not one of them. Add
+that address to the platform's Command Center origins, then redeploy the site. Where
+the browser does not report the parent, the 10-second handshake timeout names the
+trusted origins instead.
 
 The child waits for the SDK's validated iframe context, inherits every host theme
 update, and sends MetaTables requests through delegated `fetchFastApi`. Changing
